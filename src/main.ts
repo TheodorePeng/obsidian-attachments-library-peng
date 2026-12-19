@@ -9,7 +9,7 @@ import { AttachmentRegistry } from './registry';
 import { ReferenceService } from './references';
 import { DeletionService } from './deletions';
 import { AttachmentsLibraryView, requestDeletion } from './library-view';
-import { HOVER_SOURCE, ImageNavigation } from './image-navigation';
+import { DELETE_ATTACHMENT_TITLE, HOVER_SOURCE, ImageNavigation } from './image-navigation';
 import { confirmAction } from './dialogs';
 import { isEligiblePath } from './file-policy';
 import { GalleryPropertyEdits } from './property-edits';
@@ -72,7 +72,7 @@ export default class AttachmentsLibraryPlugin extends Plugin {
         this.updates.isActive = this.migration.isActive = () => !this.stopped;
         this.basesCreator = new BasesCreator(this.app, this.settings);
         this.basesCreator.isActive = this.deletions.isActive = () => !this.stopped;
-        this.images = new ImageNavigation(this.app, this.settings, this.registry, this.sidecarManager);
+        this.images = new ImageNavigation(this.app, this.settings, this.registry, this.sidecarManager, path => { void this.requestDeletion([path], 'pair'); });
         this.registerHoverLinkSource(HOVER_SOURCE, { display: 'Attachments Library Peng', defaultMod: true });
         this.registerHoverLinkSource(GALLERY_HOVER_SOURCE, { display: 'Attachment gallery index', defaultMod: true });
         this.registerBasesView(VIEW_TYPE, { name: 'Attachment gallery (Peng)', icon: 'layout-grid', options: galleryViewOptions, factory: (controller, container) => new AttachmentsLibraryView(controller, container, this) });
@@ -83,12 +83,12 @@ export default class AttachmentsLibraryPlugin extends Plugin {
         this.registerEvent(this.app.metadataCache.on('changed', (file: TFile, data: string) => { if (this.deletions.ownsPath(file.path)) return; this.registry.invalidate(file.path); this.references.cacheChanged(file.path, data); }));
         this.registerEvent(this.app.metadataCache.on('resolved', () => { this.queue(() => this.refreshUsage()); }));
         this.registerEvent(this.app.workspace.on('file-menu', (menu, file) => {
-            if (!(file instanceof TFile)) return;
+            if (this.stopped || !(file instanceof TFile)) return;
             const record = this.registry.byIndex.get(file.path) ?? this.registry.records.get(file.path);
             if (!record?.indexPath) return;
             menu.addItem(item => item.setTitle('Open attachment gallery').setIcon('images').onClick(() => { this.queue(() => this.openLibrary()); }));
             menu.addItem(item => item.setTitle('Attachments library: delete metadata only…').setIcon('file-minus').onClick(() => { void this.requestDeletion([file.path], 'metadata-only'); }));
-            menu.addItem(item => item.setTitle('Attachments library: delete attachment and metadata…').setIcon('trash-2').onClick(() => { void this.requestDeletion([file.path], 'pair'); }));
+            menu.addItem(item => item.setTitle(DELETE_ATTACHMENT_TITLE).setIcon('trash-2').onClick(() => { void this.requestDeletion([file.path], 'pair'); }));
         }));
         this.ready = new Promise<void>(resolve => { this.app.workspace.onLayoutReady(() => { if (this.stopped) { resolve(); return; } void this.restoreGalleryViews().then(() => this.refreshUsage(true)).catch(error => this.report(error)).finally(() => { this.initializing = false; void this.deletions.recovery.list(recoveryVault(this.app)).then(records => { const interrupted = records.filter(record => !['complete', 'restored', 'not-executed'].includes(record.phase)); if (interrupted.length) this.recentReport = interrupted.length + ' interrupted deletion(s). Open Maintenance & recovery to review.'; }).catch(error => this.report(error)); resolve(); }); }); });
         this.addCommand({ id: 'open-library', name: 'Open attachment gallery', callback: () => { this.queue(() => this.openLibrary()); } });

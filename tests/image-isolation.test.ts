@@ -1,10 +1,97 @@
 // @vitest-environment happy-dom
 import { it, expect, vi } from 'vitest';
-import { ImageNavigation } from '../src/image-navigation';
+import { DELETE_ATTACHMENT_TITLE, ImageNavigation } from '../src/image-navigation';
+import * as obsidian from 'obsidian';
 import { AttachmentRegistry } from '../src/registry';
 import { SidecarManager } from '../src/sidecar-manager';
 import { DEFAULT_SETTINGS } from '../src/types';
 import { fixture } from './fixture';
+it('offers one reading-view delete action for the resolved rendered image and rejects a changed target', async () => {
+    const f = fixture({
+        'One/a.png': 'one', 'Two/a.png': 'two', 'Two/loose.png': 'unmanaged',
+        'Library/one.md': '---\n_filePath: One/a.png\nattachment: "[[One/a.png]]"\n---\n',
+        'Library/two.md': '---\n_filePath: Two/a.png\nattachment: "[[Two/a.png]]"\n---\n',
+    });
+    const settings = { ...DEFAULT_SETTINGS };
+    const registry = new AttachmentRegistry(f.app, settings);
+    await registry.refresh();
+    const remove = vi.fn();
+    const images = new ImageNavigation(f.app, settings, registry, new SidecarManager(f.app, settings, registry), remove);
+    const root = document.body.createDiv({ cls: 'markdown-preview-view' });
+    const host = root.createEl('span', { cls: 'internal-embed', attr: { src: 'a.png' } });
+    const image = host.createEl('img', { attr: { src: 'app://Two/a.png?1' } });
+    const menus = (obsidian as any).menuInstances;
+    const resource = 'app://Two/a.png';
+    f.app.vault.getResourcePath = (file: obsidian.TFile) => new URL('app://' + file.path).href;
+    image.src = new URL(resource + '?1').href;
+    const stop = images.observe(root, () => 'Two/note.md');
+    const click = (target: HTMLElement) => target.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    try {
+        const count = menus.length;
+        images.refresh();
+        expect(click(image)).toBe(false);
+        expect(menus).toHaveLength(count + 1);
+        const [item] = menus.at(-1).items;
+        expect(item.title).toBe(DELETE_ATTACHMENT_TITLE);
+        expect(remove).not.toHaveBeenCalled();
+        item.callback();
+        expect(remove).toHaveBeenCalledExactlyOnceWith('Two/a.png');
+        expect(click(host)).toBe(true);
+        image.src = 'app://One/a.png';
+        expect(click(image)).toBe(true);
+        item.callback();
+        expect(remove).toHaveBeenCalledOnce();
+        host.setAttribute('src', 'loose.png');
+        image.src = 'app://Two/loose.png';
+        expect(click(image)).toBe(true);
+        host.setAttribute('src', 'a.png');
+        image.src = resource;
+        stop();
+        expect(click(image)).toBe(true);
+        expect(menus).toHaveLength(count + 1);
+    } finally {
+        images.dispose();
+        root.remove();
+    }
+});
+it('resolves data-src and currentSrc for the reading-view menu and ignores empty or disposed targets', async () => {
+    const f = fixture({
+        'a.png': 'x',
+        'Library/a.md': '---\n_filePath: a.png\nattachment: "[[a.png]]"\n---\n',
+    });
+    const settings = { ...DEFAULT_SETTINGS };
+    const registry = new AttachmentRegistry(f.app, settings);
+    await registry.refresh();
+    const remove = vi.fn();
+    const images = new ImageNavigation(f.app, settings, registry, new SidecarManager(f.app, settings, registry), remove);
+    const root = document.body.createDiv({ cls: 'markdown-preview-view' });
+    const host = root.createEl('span', { cls: 'internal-embed', attr: { 'data-src': 'a.png' } });
+    const image = host.createEl('img');
+    const empty = root.createEl('span', { cls: 'internal-embed' });
+    const emptyImage = empty.createEl('img');
+    const menus = (obsidian as any).menuInstances;
+    f.app.vault.getResourcePath = (file: obsidian.TFile) => new URL('app://' + file.path).href;
+    Object.defineProperty(image, 'currentSrc', { value: new URL('app://a.png?2').href, configurable: true });
+    images.observe(root, () => 'note.md');
+    const click = (target: HTMLElement) => target.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    try {
+        const count = menus.length;
+        images.refresh();
+        expect(click(emptyImage)).toBe(true);
+        expect(click(image)).toBe(false);
+        expect(menus).toHaveLength(count + 1);
+        const [item] = menus.at(-1).items;
+        expect(item.title).toBe(DELETE_ATTACHMENT_TITLE);
+        item.callback();
+        expect(remove).toHaveBeenCalledExactlyOnceWith('a.png');
+        images.dispose();
+        item.callback();
+        expect(remove).toHaveBeenCalledOnce();
+    } finally {
+        images.dispose();
+        root.remove();
+    }
+});
 it('keeps the button outside the original embed and isolates both native hover paths', async () => {
     const f = fixture({ 'a.png': 'x', 'Library/a.md': '---\n_filePath: a.png\nattachment: "[[a.png]]"\n---\n' });
     const settings = { ...DEFAULT_SETTINGS }; const registry = new AttachmentRegistry(f.app, settings); await registry.refresh();

@@ -19,6 +19,26 @@ it('requires execute confirmation and trashes asset before metadata locally', as
 import { vi } from 'vitest';
 import { MarkdownView } from 'obsidian';
 async function setup(extra: Record<string, string> = {}, overrides: any = {}) { const f = fixture({ 'a.png': 'image', 'Library/a.md': '---\n_filePath: a.png\nattachment: "[[a.png]]"\n---\nOCR text', ...extra }); const r = new AttachmentRegistry(f.app, { ...DEFAULT_SETTINGS, ...overrides }); const refs = new ReferenceService(f.app, r); const d = new DeletionService(f.app, r, refs); return { ...f, r, refs, d }; }
+it('checks reading-view data even when the hidden Markdown editor retains pre-cleanup text', async () => {
+    const before = 'Before\n\n![[a.png]]\n\nAfter';
+    const f = await setup({ 'note.md': before });
+    let staleRead = true;
+    const view = Object.assign(new MarkdownView(), {
+        file: f.files.get('note.md'), editor: { getValue: () => before },
+        getMode: () => 'preview' as const,
+        getViewData: () => {
+            const text = f.data.get('note.md')!;
+            if (text === before || !staleRead) return text;
+            staleRead = false;
+            return before;
+        },
+    });
+    f.app.workspace.getLeavesOfType = type => type === 'markdown' ? [{ view }] : [];
+    const plan = await f.d.prepare(['a.png'], 'pair');
+    expect((await f.d.execute(plan)).status).toBe('complete');
+    expect(staleRead).toBe(false);
+    expect(f.data.get('note.md')).toBe('Before\n\n\n\nAfter');
+});
 it('deduplicates selection and skips keep/conflict/unknown records in mixed selection', async () => { const f = await setup({ 'b.png': 'image', 'Library/b.md': '---\n_filePath: b.png\nattachment: "[[b.png]]"\nal_keep: true\n---\n' }); const plan = await f.d.prepare(['a.png', 'Library/a.md', 'b.png', 'unmanaged.png'], 'pair'); expect(plan.targets).toHaveLength(1); expect(plan.skipped).toHaveLength(2); expect(plan.targets[0].hasUserBody).toBe(true); await f.d.execute(plan); expect(f.files.has('b.png')).toBe(true); });
 it('blocks all protected, missing index and empty selections', async () => { const f = await setup({ 'b.png': 'x', 'n.md': '[[a.png]]' }); expect((await f.d.prepare(['a.png'], 'pair')).changes).toHaveLength(1); expect((await f.d.prepare(['b.png'], 'pair')).skipped[0].reason).toContain('No unique metadata'); expect((await f.d.prepare([], 'pair')).targets).toHaveLength(0); });
 it('metadata-only preserves used asset but refuses any incoming index links', async () => { const f = await setup({ 'n.md': '[[a.png]]' }); const plan = await f.d.prepare(['a.png'], 'metadata-only'); await f.d.execute(plan); expect(f.files.has('a.png')).toBe(true); expect(f.files.has('Library/a.md')).toBe(false); const g = await setup({ 'n.md': '[[Library/a.md]]' }); expect((await g.d.prepare(['a.png'], 'metadata-only')).skipped[0].reason).toContain('referenced'); });

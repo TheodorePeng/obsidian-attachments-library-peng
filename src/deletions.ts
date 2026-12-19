@@ -140,17 +140,34 @@ export class DeletionService {
             await this.app.fileManager.processFrontMatter(file, (frontmatter: Record<string, unknown>) => {
                 if (!this.isActive() || this.hasPendingEdits(indexPath) || this.app.vault.getFileByPath(indexPath) !== file) throw new Error('The index changed. Recheck before continuing.');
                 if (JSON.stringify(frontmatter) !== JSON.stringify(metadata)) throw new Error('The index changed. Recheck before continuing.');
-                for (const leaf of this.app.workspace.getLeavesOfType('markdown')) if (leaf.view instanceof MarkdownView && leaf.view.file === file && leaf.view.editor.getValue() !== before) throw new Error('Save the index before continuing.');
+                for (const leaf of this.app.workspace.getLeavesOfType('markdown')) if (leaf.view instanceof MarkdownView && leaf.view.file === file && this.markdownViewText(leaf.view) !== before) throw new Error('Save the index before continuing.');
                 if (frontmatter.keep === true) frontmatter.keep = false;
                 if (frontmatter.al_keep === true) frontmatter.al_keep = false;
             });
             this.registry.invalidate(indexPath); await this.registry.refresh(true); await this.references.refresh(undefined, false);
         } finally { this.ownedPaths.clear(); this.busy = false; }
     }
-    private async assertCleanEditors(paths: ReadonlySet<string>): Promise<void> {
+    private markdownViewText(view: MarkdownView): string {
+        // Reading view tracks disk updates independently of its hidden editor.
+        return view.getMode() === 'preview' ? view.getViewData() : view.editor.getValue();
+    }
+    private async assertCleanEditors(paths: ReadonlySet<string>, written?: ReadonlyMap<string, { before: string; after: string }>): Promise<void> {
         for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
             const view = leaf.view;
-            if (view instanceof MarkdownView && view.file && paths.has(view.file.path) && view.editor.getValue() !== await this.app.vault.read(view.file)) throw new Error('Unsaved editor: ' + view.file.path);
+            if (!(view instanceof MarkdownView) || !view.file || !paths.has(view.file.path)) continue;
+            const file = view.file, path = file.path;
+            const change = written?.get(path);
+            const deadline = Date.now() + 500;
+            while (true) {
+                const disk = await this.app.vault.read(file);
+                if (leaf.view !== view || view.file !== file || file.path !== path) throw new Error('Markdown view changed; preview again: ' + path);
+                const buffer = this.markdownViewText(view);
+                if (buffer === disk) break;
+                // Wait for Obsidian to apply our own write to the view. Other
+                // differences still abort immediately, including new edits.
+                if (!change || buffer !== change.before || disk !== change.after || Date.now() >= deadline) throw new Error('Unsaved editor: ' + path);
+                await new Promise<void>(resolve => window.setTimeout(resolve, 25));
+            }
         }
         for (const leaf of this.app.workspace.getLeavesOfType('canvas')) {
             const view = leaf.view as unknown as { file?: TFile; getViewData?: () => string };
@@ -237,6 +254,7 @@ export class DeletionService {
         const identities = this.identities.get(plan.token)!; this.identities.delete(plan.token);
         this.ownedPaths = new Set([...plan.targets.flatMap(target => target.files.map(file => file.path)), ...plan.changes.map(change => change.path)]);
         let journal: Journal | undefined, mutated = false;
+        const written = new Map<string, { before: string; after: string }>();
         try {
             await this.assertCleanEditors(this.ownedPaths);
             for (const [path, file] of identities) if (this.app.vault.getFileByPath(path) !== file) throw new Error('File identity changed: ' + path);
@@ -249,15 +267,16 @@ export class DeletionService {
             await this.recovery.phase(journal, 'editing');
             for (const change of plan.changes) {
                 if (!this.isActive()) throw new Error('Plugin stopped');
-                await this.assertCleanEditors(this.ownedPaths);
+                await this.assertCleanEditors(this.ownedPaths, written);
                 const file = this.app.vault.getFileByPath(change.path); if (!file || identities.get(change.path) !== file) throw new Error('Source identity changed');
                 await this.app.vault.process(file, current => { if (current !== change.before) throw new Error('Source changed: ' + change.path); return change.after; }); mutated = true;
+                written.set(change.path, change);
             }
             await this.registry.refresh(true); await this.verify(plan, await this.snapshot(), true);
             await this.recovery.phase(journal, 'trashing');
             for (const target of plan.targets) for (const expected of target.files) {
                 if (!this.isActive()) throw new Error('Plugin stopped');
-                await this.assertCleanEditors(this.ownedPaths);
+                await this.assertCleanEditors(this.ownedPaths, written);
                 // A fresh source snapshot detects newly introduced references between trash steps.
                 const refs = await this.snapshot();
                 const current = this.registry.records.get(target.assetPath)!;
