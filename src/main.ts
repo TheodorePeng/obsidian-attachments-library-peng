@@ -39,13 +39,15 @@ export default class AttachmentsLibraryPlugin extends Plugin {
     readonly galleryViews = new Set<AttachmentsLibraryView>();
     ready: Promise<void> = Promise.resolve();
     private eventQueue = Promise.resolve();
+    private usageRefreshTimer: number | undefined;
+    private usageRefreshScheduled = false;
     private stopped = false;
     private initializing = true;
     private autoCreateEpoch = 0;
     private baseBusy = false;
     private settingsTab?: AttachmentsLibrarySettingsTab;
     async onload(): Promise<void> {
-        this.register(() => { this.stopped = true; });
+        this.register(() => { this.stopped = true; window.clearTimeout(this.usageRefreshTimer); });
         this.store.context = this.app.vault.getName?.() ?? '';
         await this.loadSettings(); await initI18n(); if (this.stopped) return;
         this.registry = new AttachmentRegistry(this.app, this.settings);
@@ -81,7 +83,7 @@ export default class AttachmentsLibraryPlugin extends Plugin {
         this.register(() => { for (const view of [...this.galleryViews]) view.unload(); this.references.dispose(); this.images.dispose(); if (this.propertyEdits.drafts.size) new Notice('Unsubmitted property drafts were not written.'); this.propertyEdits.dispose(); });
         this.registerVaultEvents();
         this.registerEvent(this.app.metadataCache.on('changed', (file: TFile, data: string) => { if (this.deletions.ownsPath(file.path)) return; this.registry.invalidate(file.path); this.references.cacheChanged(file.path, data); }));
-        this.registerEvent(this.app.metadataCache.on('resolved', () => { this.queue(() => this.refreshUsage()); }));
+        this.registerEvent(this.app.metadataCache.on('resolved', () => this.scheduleUsageRefresh()));
         this.registerEvent(this.app.workspace.on('file-menu', (menu, file) => {
             if (this.stopped || !(file instanceof TFile)) return;
             const record = this.registry.byIndex.get(file.path) ?? this.registry.records.get(file.path);
@@ -99,6 +101,20 @@ export default class AttachmentsLibraryPlugin extends Plugin {
     }
     private report(error: unknown): void { new Notice(error instanceof Error ? error.message : 'Attachments Library operation failed'); }
     private queue(action: () => Promise<void>): void { this.eventQueue = this.eventQueue.then(() => this.stopped ? undefined : action()).catch(error => this.report(error)); }
+    private scheduleUsageRefresh(): void {
+        if (this.stopped || this.usageRefreshScheduled) return;
+        this.usageRefreshScheduled = true;
+        // Several notifications can refer to the same set of dirty files.
+        // Keep one refresh waiting even while earlier Vault work is queued.
+        this.usageRefreshTimer = window.setTimeout(() => {
+            this.usageRefreshTimer = undefined;
+            this.queue(async () => {
+                await this.ready;
+                this.usageRefreshScheduled = false;
+                if (!this.stopped) await this.refreshUsage();
+            });
+        }, 100);
+    }
     private registerVaultEvents(): void {
         this.registerEvent(this.app.vault.on('create', (file: TAbstractFile) => {
             if (!(file instanceof TFile) || this.deletions.ownsPath(file.path)) return;
@@ -106,6 +122,10 @@ export default class AttachmentsLibraryPlugin extends Plugin {
             const accept = !this.initializing && this.settings.autoCreateOnNew;
             const epoch = this.autoCreateEpoch;
             const allowed = () => accept && epoch === this.autoCreateEpoch && this.settings.autoCreateOnNew && !this.stopped;
+            if (!allowed() || !isEligiblePath(file.path, this.settings)) {
+                this.scheduleUsageRefresh();
+                return;
+            }
             this.queue(async () => { if (allowed() && isEligiblePath(file.path, this.settings)) { try { validateFolder(this.app, this.settings.libraryFolder, this.settings); await this.sidecarManager.createSidecar(file, undefined, undefined, allowed); } catch (error) { this.report(error); } } await this.refreshUsage(); });
         }));
         this.registerEvent(this.app.vault.on('delete', (file: TAbstractFile) => { if (this.deletions.ownsPath(file.path)) return; this.references.schedule(file.path); this.references.invalidateResolution(); this.queue(() => this.refreshUsage()); }));
@@ -127,7 +147,7 @@ export default class AttachmentsLibraryPlugin extends Plugin {
                 await this.refreshUsage();
             });
         }));
-        this.registerEvent(this.app.vault.on('modify', (file: TAbstractFile) => { if (!(file instanceof TFile) || this.deletions.ownsPath(file.path)) return; this.registry.invalidate(file.path); this.references.markDirty(file.path); this.queue(() => this.refreshUsage()); }));
+        this.registerEvent(this.app.vault.on('modify', (file: TAbstractFile) => { if (!(file instanceof TFile) || this.deletions.ownsPath(file.path)) return; this.registry.invalidate(file.path); this.references.markDirty(file.path); this.scheduleUsageRefresh(); }));
     }
     async refreshUsage(full = false): Promise<void> {
         if (this.stopped || this.deletions?.active) return;
